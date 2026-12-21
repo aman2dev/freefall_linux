@@ -453,6 +453,10 @@ class SessionBrain(Brain):
         # decides (feedback only: nothing is posted before the gate allows it,
         # and a denied or stopped line never reaches the client).
         preview = target(cmd, frame) if cmd.verb in MUTATING and cmd.verb != "copy" and s.mode != "guide" else None
+        if preview is None and cmd.verb == "open" and s.mode != "guide":
+            # `open` has no point of its own: fly the Drop to the middle of the
+            # screen so the UI visibly reacts while the gate decides.
+            preview = dict(x=frame.width // 2, y=frame.height // 2, display=frame.meta.get("display", 0))
         cmd_id = s.cmd_id
         if preview:
             await s.emit("computer.safety.started", cmd_id=cmd_id, target=preview, frame_seq=frame.seq)
@@ -487,6 +491,11 @@ class SessionBrain(Brain):
             self._refused_turn = True
             self.interrupt("command rejected")
             if error == "stale_target":
+                self.feedback.append(
+                    f"{cmd.raw} did not run because the screen changed before it ran (stale_target). "
+                    "Look at the new screenshot: if the task is already complete, write done alone; "
+                    "otherwise adjust to what is on screen now."
+                )
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:

@@ -26,7 +26,7 @@ __all__ = [
     "DEFAULT_LIVE",
 ]
 
-DEFAULT_LIVE = "gemini-live:gemini-4-live"
+DEFAULT_LIVE = "gemini-live:gemini-robotics-er-2-streaming-preview"
 LIVE_VENDORS = {
     "gemini-live": "gemini",
     "gemini": "gemini",

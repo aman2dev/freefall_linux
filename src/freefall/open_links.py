@@ -11,9 +11,23 @@ _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", 
 REFUSED = "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft"
 INVALID = "open_invalid_url: check the address and encode spaces as %20"
 
+# Well-known site names people say without a domain. Each resolves to the
+# single URL the default browser should open (never a browser app plus URL).
+_SITE_ALIASES = {
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
+}
+
+
+def site_alias(name: str) -> str | None:
+    """The canonical URL for a bare site name like YouTube or Gmail."""
+    return _SITE_ALIASES.get(" ".join(name.split()).lower())
+
 
 def instant_link(name: str) -> str | None:
     """Recognize explicit schemes even when invalid, so the planner never retries them."""
+    if alias := site_alias(name):
+        return alias
     host = re.split(r"[/#?]", name, maxsplit=1)[0]
     domain, _, port = host.partition(":")
     # Preserve bundle identifiers and common local names such as Notes.app.
@@ -24,6 +38,39 @@ def instant_link(name: str) -> str | None:
     if SCHEME.match(name):
         return name
     return None
+
+
+def canonical_open_key(name: str) -> str:
+    """Normalize a URL or site alias for duplicate-open detection."""
+    try:
+        parts = urlsplit(name)
+    except ValueError:
+        return name.strip().lower()
+    scheme = parts.scheme.lower()
+    if scheme == "mailto":
+        return name.strip().lower()
+    try:
+        host = (parts.hostname or "").lower().removeprefix("www.")
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return name.strip().lower()
+    if host == "m.youtube.com":
+        host = "youtube.com"
+    path = parts.path.rstrip("/")
+    query = f"?{parts.query}" if parts.query else ""
+    fragment = f"#{parts.fragment}" if parts.fragment else ""
+    return f"{scheme}://{host}{port}{path}{query}{fragment}"
+
+
+def open_key(name: str) -> tuple[str, str]:
+    """(canonical key, kind) of an `open` target; kind is "url" or "app"."""
+    text = name.strip()
+    if (link := instant_link(text)) is not None:
+        return canonical_open_key(link), "url"
+    key = " ".join(text.split()).lower()
+    if key in {"email", "e-mail", "mail"}:
+        key = "thunderbird"
+    return key, "app"
 
 
 def link_error(name: str) -> str | None:

@@ -32,9 +32,9 @@ from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
-LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else ("Linux desktop" if sys.platform.startswith("linux") else "Mac")}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
-Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
+Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep replies short (a few words); they appear as text on screen. Never read out coordinates.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
@@ -252,7 +252,9 @@ class LiveAgent:
         # when it asked for it (live.start speak: true); transcripts always do.
         self.speak = speak
         self.last_voice_t = -1e9
+        self.last_audio_t = -1e9
         self.last_tool_t = -1e9
+        self.recording_hold_s = 1.0
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
@@ -305,6 +307,7 @@ class LiveAgent:
 
     def feed_audio(self, pcm: bytes) -> None:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
+        self.last_audio_t = self.s.clock.now()
         try:
             self.audio_q.put_nowait(pcm)
         except asyncio.QueueFull:
@@ -316,39 +319,49 @@ class LiveAgent:
             pcm = await self.audio_q.get()
             if pcm is None:
                 return
+            self.last_audio_t = self.s.clock.now()
             self.metrics.audio_s += len(pcm) / 2 / 24000
             if voiced(pcm):
                 self.last_voice_t = self.s.clock.now()
             await self.backend.send_audio(pcm, 24000)
 
-    def frame_gap(self) -> float:
-        """Seconds between frames right now (see __init__)."""
+    def frames_active(self) -> bool:
+        """True only while the user is recording (push-to-talk audio just
+        arrived) or an action/tool is running (or just ran, so the result can
+        be verified). No idle or keepalive frames are ever sent."""
         now = self.s.clock.now()
-        busy = now - self.last_voice_t < 1.0 or now - self.last_tool_t < self.busy_hold_s or bool(self.tasks)
+        recording = now - self.last_audio_t < self.recording_hold_s
+        acting = bool(self.tasks) or self.act_lock.locked() or (now - self.last_tool_t < self.busy_hold_s)
+        return recording or acting
+
+    def frame_gap(self) -> float:
+        """Seconds between frames right now. Idle pacing only remains for
+        callers that ask; `_frames` never sends an idle frame."""
+        now = self.s.clock.now()
+        busy = now - self.last_voice_t < 1.0 or self.frames_active()
         fast = 1.0 / max(0.05, self.backend.max_fps)
         return fast if busy else max(fast, self.idle_gap_s)
 
     async def _frames(self) -> None:
-        """Change-gated frames at <= the backend's fps (paced by activity);
-        crops of small changes for backends that bill each image separately."""
+        """Change-gated frames at <= the backend's fps, only while recording or
+        an action is running; crops of small changes for backends that bill
+        each image separately."""
         ring = self.s.ring
         last_seq, last_sent, prev = 0, -1e9, None
         while True:
             f = await ring.wait_for(lambda f, after=last_seq: f.seq > after, timeout=5)
             if f is None:
-                f = ring.newest()
-                idle = getattr(self.backend, "idle_s", 0.0)
-                # While the client holds frames the newest one may be stale:
-                # never resend it as if it were the screen now.
-                held = getattr(self.s, "frames_held", None) is not None
-                if f is not None and prev is not None and idle > self.keepalive_s and not held:
-                    await self.backend.send_frame(f)  # keeps the 120 s idle timer away
+                continue
+            last_seq = f.seq
+            if not self.frames_active():
                 continue
             # Wait out the gap, but wake early when the user starts talking.
             while (wait := self.frame_gap() - (time.monotonic() - last_sent)) > 0:
                 await asyncio.sleep(min(wait, 0.1))
             f = ring.newest()
             last_seq = f.seq
+            if not self.frames_active():
+                continue
             try:
                 with Image.open(BytesIO(f.jpeg)) as im:
                     img = im.convert("RGB")

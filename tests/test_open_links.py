@@ -33,6 +33,10 @@ def _mac_brain(monkeypatch):
             "open mailto:me@example.org?subject=Hi%20there&body=Hello",
             "mailto:me@example.org?subject=Hi%20there&body=Hello",
         ),
+        ("open YouTube", "https://www.youtube.com"),
+        ("open youtube", "https://www.youtube.com"),
+        ("open gmail", "https://mail.google.com"),
+        ("please open Gmail.", "https://mail.google.com"),
     ],
 )
 def test_instant_link_is_one_gated_command(request_text, address):
@@ -68,6 +72,13 @@ def test_unknown_scheme_never_falls_back_to_a_planner(address):
 )
 def test_malformed_link_is_rejected(address):
     assert isinstance(parse_line("open " + quote(address)), Rejected)
+
+
+def test_email_stays_one_app_launch_and_site_aliases_are_one_url():
+    assert instant.match("open email") == instant.Intent("open", text="email")
+    assert instant.plan(instant.match("open email"), 640, 400) == ['open "email"']
+    assert instant.plan(instant.match("open YouTube"), 640, 400) == ['open "https://www.youtube.com"']
+    assert instant.plan(instant.match("open Gmail"), 640, 400) == ['open "https://mail.google.com"']
 
 
 def test_app_folder_and_longer_tasks_keep_their_meaning():

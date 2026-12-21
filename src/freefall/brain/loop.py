@@ -41,7 +41,8 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
-from ..open_links import SCHEME
+from ..instant import is_browser
+from ..open_links import SCHEME, open_key
 from ..providers.base import Message, Provider, unreadable_reply
 from ..redact import error_text
 from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
@@ -381,6 +382,9 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
+        # Why the run is interrupted, so the next turn can carry accurate
+        # feedback: a user takeover vs a stale/refused line vs a replan.
+        self._interrupt_reason = ""
         # A terminal confirmation is open, and when the last one opened and
         # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
         self._answering = False
@@ -413,6 +417,10 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
+        # Open lines that succeeded in this task, and whether a URL was opened.
+        # A website is opened once; a browser app is never launched on top.
+        self._opened_targets: set[str] = set()
+        self._opened_url = False
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -471,6 +479,7 @@ class Brain:
                 self._target_pending = False
                 self._refocus_target = None
                 self._log("refocus", line="", result="pending_cleared", reason=reason)
+        self._interrupt_reason = reason
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -597,7 +606,7 @@ class Brain:
                     self._finish_timing(timing)
                     return
                 self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
-                can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
+                can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) in {"macos", "linux"}
                 how = (
                     'To launch or switch to an app write open "App Name".'
                     if can_open
@@ -1190,6 +1199,24 @@ class Brain:
             return
         if "stroke_checked" not in timing.extra and self.skips_past_stroke_limit(cmd, timing, assessment):
             return
+        if cmd.verb == "open" and (why := self._duplicate_open(cmd)):
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", why))
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            timing.extra["repeat_skipped"] = True
+            timing.extra["duplicate_open"] = True
+            self.feedback.append(
+                f"{cmd.raw} was skipped: {why}. Do not open it again; check the screenshot and reply done "
+                "if it is already open, or continue with the next step."
+            )
+            self.confirmed.append(f"{cmd.as_written} (skipped: {why})")
+            self.print(f"  SKIPPED {cmd.raw}: {why}")
+            self._log("open_skipped", line=cmd.raw, reason=why)
+            self._finish_timing(timing)
+            return
         if cmd.verb in MUTATING and self._repeats(cmd):
             self._not_run(cmd)
             if assessment is not None:
@@ -1362,6 +1389,10 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
+            key, kind = open_key(cmd.args["text"])
+            self._opened_targets.add(key)
+            if kind == "url":
+                self._opened_url = True
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -1809,6 +1840,16 @@ class Brain:
         no pointing or inspecting, no done."""
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
 
+    def _duplicate_open(self, cmd: Command) -> str | None:
+        """Why an open line repeats one that already ran in this task, if it does."""
+        text = cmd.args.get("text", "")
+        key, kind = open_key(text)
+        if key in self._opened_targets:
+            return "it was already opened in this task"
+        if kind == "app" and self._opened_url and is_browser(text):
+            return "a website was already opened in the default browser"
+        return None
+
     def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
         turns ran these same actions and this turn is starting a third copy."""
@@ -2093,6 +2134,8 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._opened_targets.clear()
+        self._opened_url = False
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
@@ -2128,7 +2171,16 @@ class Brain:
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                reason = self._interrupt_reason
+                self._interrupt_reason = ""
+                if reason.startswith("user") or not reason:
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
+                elif reason == "command rejected":
+                    self.feedback.append(
+                        "The previous turn stopped after a line did not run. Check the new screenshot: "
+                        "if the result is already on screen, reply with done alone; otherwise adjust."
+                    )
+                # needs_replan already added its own feedback line.
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")

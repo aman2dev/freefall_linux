@@ -82,6 +82,9 @@ def test_usage_cost():
     )
     assert (u.in_audio, u.in_image, u.in_text, u.out_text) == (1000, 2000, 500, 50)
     assert abs(u.cost("gemini-4-live") - (1000 * 3 + 2000 * 1 + 500 * 0.75 + 50 * 4.5) / 1e6) < 1e-12
+    assert abs(
+        u.cost("gemini-robotics-er-2-streaming-preview") - (1000 * 1 + 2000 * 1 + 500 * 1 + 50 * 5) / 1e6
+    ) < 1e-12
     o = oa_usage(
         {"input_token_details": {"audio_tokens": 10, "image_tokens": 5}, "output_token_details": {"text_tokens": 3}}
     )
@@ -241,12 +244,14 @@ def test_openai_crops_keep_a_full_screen_in_context(limit, expected):
 
     async def run():
         session = Mock()
+        session.clock.now = Mock(return_value=100.0)
         session.ring.wait_for = AsyncMock(side_effect=frames)
         session.ring.newest.side_effect = frames
         backend = OpenAIRealtimeBackend(api_key="k")
         backend.keep_images = limit
         backend._ws = AsyncMock()
         agent = LiveAgent(session, backend, None, None)
+        agent.last_audio_t = 100.0  # recording: frames are active
         agent.frame_gap = lambda: 0
         with pytest.raises(StopAsyncIteration):
             await agent._frames()
@@ -589,6 +594,72 @@ def test_frame_pacing_fast_when_speaking_slow_when_idle():
 
     idle, talking = asyncio.run(run())
     assert idle == 3.0 and talking == 1.0
+
+
+def _gating_agent(now=100.0):
+    session = Mock()
+    session.clock.now = Mock(return_value=now)
+    backend = FakeLiveBackend()
+    agent = LiveAgent(session, backend, None, None)
+    agent.frame_gap = lambda: 0
+    return agent, backend, session
+
+
+def test_idle_live_session_sends_no_frames():
+    async def run():
+        frame = Frame(jpeg(), 1280, 831, t=1.0, seq=1)
+        agent, backend, session = _gating_agent()
+        session.ring.wait_for = AsyncMock(side_effect=[frame])
+        session.ring.newest.side_effect = [frame]
+        assert not agent.frames_active()
+        with pytest.raises(StopAsyncIteration):
+            await agent._frames()
+        return backend.frames_sent
+
+    assert asyncio.run(run()) == 0
+
+
+@pytest.mark.parametrize("reason", ["recording", "recent_tool"])
+def test_live_frames_are_sent_while_recording_or_acting(reason):
+    async def run():
+        frame = Frame(jpeg(), 1280, 831, t=1.0, seq=1)
+        agent, backend, session = _gating_agent()
+        if reason == "recording":
+            agent.last_audio_t = 100.0
+        else:
+            agent.last_tool_t = 97.0
+        session.ring.wait_for = AsyncMock(side_effect=[frame])
+        session.ring.newest.side_effect = [frame]
+        assert agent.frames_active()
+        with pytest.raises(StopAsyncIteration):
+            await agent._frames()
+        return backend.frames_sent
+
+    assert asyncio.run(run()) == 1
+
+
+def test_live_frames_active_for_locked_action_and_running_tasks():
+    async def run():
+        agent, _, _ = _gating_agent()
+        idle = agent.frames_active()
+        async with agent.act_lock:
+            locked = agent.frames_active()
+        gate = asyncio.Event()
+
+        async def running():
+            await gate.wait()
+
+        task = asyncio.create_task(running())
+        agent.tasks.add(task)
+        held = agent.frames_active()
+        gate.set()
+        await task
+        agent.tasks.discard(task)
+        agent.last_tool_t = 90.0
+        expired_tool = agent.frames_active()
+        return idle, locked, held, expired_tool
+
+    assert asyncio.run(run()) == (False, True, True, False)
 
 
 def test_live_protocol_events_route_audio_and_stop():

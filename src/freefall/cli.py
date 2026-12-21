@@ -1333,7 +1333,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="headless",
         help="comma list: headless, overlay (the client with the companion overlay the app shows)",
     )
-    lb.add_argument("--live-provider", default="gemini-live:gemini-4-live")
+    lb.add_argument("--live-provider", default="gemini-live:gemini-robotics-er-2-streaming-preview")
     lb.add_argument(
         "--planner", default="gemini-computer-use:gemini-3.5-flash-lite", help="provider for the planner loop"
     )
@@ -1589,9 +1589,10 @@ def cmd_serve(args):
     from .audio import local_speech
 
     if local_speech.is_local(cfg.stt):
+        # The model is loaded on the first microphone audio and released right
+        # after each transcription, so an idle brain keeps almost no RAM.
         if why := local_speech.problem(cfg.stt):
             print(f"note: push to talk will not work yet. {why}", flush=True)
-        local_speech.preload(cfg.stt)
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 

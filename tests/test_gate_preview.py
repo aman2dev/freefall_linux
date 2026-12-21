@@ -74,6 +74,24 @@ def test_lines_without_a_point_send_no_target(monkeypatch):
     assert started and all("target" not in d and "frame_seq" not in d for d in started)
 
 
+def test_open_previews_the_frame_centre_so_the_drop_reacts(monkeypatch):
+    planner(monkeypatch, 'open "https://www.youtube.com"', 'done "ok"')
+    seen, acted = asyncio.run(run_task())
+    started = next(e["data"] for e in seen if e["type"] == "computer.safety.started" and "target" in e["data"])
+    # The test frame is 128x96: the preview falls back to its centre.
+    assert started["target"] == {"x": 64, "y": 48, "display": 7}
+    assert started["frame_seq"] == 17
+    assert [a[2] for a in acted] == ['open "https://www.youtube.com"']
+
+
+def test_a_duplicate_open_is_withdrawn(monkeypatch):
+    planner(monkeypatch, 'open "https://www.youtube.com"', 'open "https://www.youtube.com/"', 'done "ok"')
+    seen, acted = asyncio.run(run_task())
+    mine = [e["data"] for e in seen if e["type"] == "computer.safety.started" and e["data"].get("target")]
+    assert len(mine) >= 2 and mine[1]["cmd_id"] in withdrawn(seen)
+    assert [a[2] for a in acted] == ['open "https://www.youtube.com"']
+
+
 def test_a_declined_line_shows_its_target_but_never_reaches_the_client(monkeypatch):
     from freefall.safety.gate import SafetyGate, Verdict
 

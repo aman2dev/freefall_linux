@@ -1,10 +1,15 @@
-"""Gemini Live backend for the always-on session (default: gemini-4-live).
+"""Gemini Live backend for the always-on session.
 
-Audio and video go in through `realtimeInput`, function calls come back as
-`toolCall` and are answered with `toolResponse`. Built on
-`providers.gemini_live.GeminiLiveSession`, which handles the 1 fps video cap,
-context window compression (past the 2-minute audio+video cap) and session
-resumption (past the 10-minute socket cap and the 120 s idle close).
+The default `gemini-robotics-er-2-streaming-preview` is the Live API model
+that accepts `responseModalities: ["TEXT"]`: audio and video go in through
+`realtimeInput`, text comes back through `serverContent.modelTurn`, and
+function calls are answered with `toolResponse`. Native-audio Live models
+(`gemini-4-live`, `gemini-3.8-live`, ...) reject TEXT, so they keep AUDIO
+output and `outputAudioTranscription`; `speak: false` still suppresses their
+voice on the client. Built on `providers.gemini_live.GeminiLiveSession`,
+which handles the 1 fps video cap, context window compression (past the
+2-minute audio+video cap) and session resumption (past the 10-minute socket
+cap and the 120 s idle close).
 """
 
 from __future__ import annotations
@@ -20,6 +25,10 @@ from ..providers.gemini_live import (
 )
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
+
+
+DEFAULT_LIVE_MODEL = "gemini-robotics-er-2-streaming-preview"
+TEXT_OUTPUT_MODELS = {DEFAULT_LIVE_MODEL}
 
 
 def usage_from(meta: dict[str, Any]) -> Usage:
@@ -55,13 +64,13 @@ class GeminiLiveBackend:
 
     def __init__(
         self,
-        model: str = "gemini-4-live",
+        model: str = DEFAULT_LIVE_MODEL,
         *,
         api_key: str | None,
         base_url: str = DEFAULT_BASE_URL,
         silence_ms: int | None = 300,
         proactive_video: bool = False,
-        thinking_level: str | None = None,
+        thinking_level: str | None = "MINIMAL",
         media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
     ):
         if not api_key:
@@ -70,7 +79,12 @@ class GeminiLiveBackend:
         self.name = f"gemini-live:{self.model}"
         self._key = api_key
         self.base_url = base_url
+        # Only the text-streaming model accepts TEXT; native-audio Live models
+        # reject it (1007), so they keep AUDIO + output transcription.
+        text_only = self.model in TEXT_OUTPUT_MODELS or "robotics-er-2-streaming" in self.model
         self.config = LiveSessionConfig(
+            response_modalities=("TEXT",) if text_only else ("AUDIO",),
+            output_audio_transcription=not text_only,
             input_audio_transcription=True,
             silence_duration_ms=silence_ms,
             proactive_video=proactive_video,
@@ -184,7 +198,7 @@ class GeminiLiveBackend:
 
 def create(model: str, config, **kw) -> GeminiLiveBackend:
     return GeminiLiveBackend(
-        model or "gemini-4-live",
+        model or DEFAULT_LIVE_MODEL,
         api_key=config.api_key("gemini"),
         base_url=config.base_url("gemini") or DEFAULT_BASE_URL,
         **kw,

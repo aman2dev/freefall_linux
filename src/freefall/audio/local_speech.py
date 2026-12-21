@@ -15,6 +15,7 @@ the model files are downloaded, each checked against its SHA-256.
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import importlib.metadata
 import os
@@ -354,6 +355,33 @@ _model: Model | None = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 
 
+def _trim_memory() -> None:
+    """Return freed native memory to the OS (glibc keeps freed ONNX arenas)."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+def _release_locked() -> None:
+    """Free the loaded model. Caller holds `_lock`."""
+    global _model
+    if _model is not None:
+        _model = None
+        _trim_memory()
+
+
+def unload() -> None:
+    """Unload the model and return its memory to the OS. Safe to call anytime;
+    waits for an in-progress transcription to finish first."""
+    with _lock:
+        _release_locked()
+
+
 def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = "") -> str:
     global _model
     with _lock:
@@ -361,14 +389,16 @@ def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = ""
             if why := problem(spec):
                 raise LocalSpeechError(why)
             _model = None  # free the other one first
+            _trim_memory()
             _model = Model(spec)
-        return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
-
-
-def preload(spec: str) -> None:
-    """Load the model in the background, so the first request does not wait."""
-    if problem(spec) is None:
-        threading.Thread(target=_run, args=(spec, None), name="speech-model", daemon=True).start()
+        if pcm is None:
+            return ""  # warm: keep the model until the utterance arrives
+        try:
+            return _model.transcribe(pcm, rate, language_hint)
+        finally:
+            # Push-to-talk is bursty: do not keep hundreds of MB resident
+            # after the transcript is done.
+            _release_locked()
 
 
 class LocalTranscription:
@@ -380,6 +410,10 @@ class LocalTranscription:
     async def warm(self) -> None:
         """Load the model now (seconds), so the first request does not wait."""
         await asyncio.to_thread(_run, self.name, None)
+
+    async def unload(self) -> None:
+        """Drop the model if it is still loaded (for example, after silence)."""
+        await asyncio.to_thread(unload)
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         t0 = time.perf_counter()

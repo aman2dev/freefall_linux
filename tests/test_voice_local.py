@@ -17,6 +17,7 @@ from email.parser import BytesParser
 from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -598,14 +599,44 @@ def test_instant_commands_never_open_live_while_voice_stays_local():
         assert task and s.job is not None
         await s.job  # no frame here, so it stops with a plain error; it never reaches a model
         assert s.live is None
-        with pytest.raises(ValueError, match="voice stays on this Mac"):
-            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+        # Refused as a reported live.state error, not a generic bad_event.
+        await s.receive(json.dumps({"type": "live.start", "data": {}}))
         assert s.live is None
         return WS.sent
 
     sent = asyncio.run(run())
     assert not any(e["type"] == "live.state" and e["data"].get("on") for e in sent)
-    assert [e for e in sent if e["type"] == "live.state"][-1]["data"]["on"] is False
+    last = [e for e in sent if e["type"] == "live.state"][-1]
+    assert last["data"]["on"] is False and "Voice stays on this Mac" in last["data"]["error"]
+
+
+def test_live_voice_consent_allows_local_stt(monkeypatch):
+    """An explicit live.start (voice_consent) may stream voice to the Live
+    model even while local Whisper is configured as the fallback."""
+    from freefall.live.fake import FakeLiveBackend
+    from freefall.server.session import Session
+
+    async def run():
+        cfg = Config(
+            stt="whisper-local",
+            provider="fake:scripted",
+            decider="local",
+            grounder="",
+            live_provider="gemini-live:gemini-4-live",
+        )
+        s = Session(cfg)
+        s.emit = AsyncMock()
+        monkeypatch.setattr(
+            "freefall.live.make_backend",
+            lambda spec, cfg, **kw: FakeLiveBackend("fixture", silence_ms=kw.get("silence_ms", 300)),
+        )
+        try:
+            await s.receive(json.dumps({"type": "live.start", "data": {"voice_consent": True}}))
+            assert s.live is not None
+        finally:
+            await s.close()
+
+    asyncio.run(run())
 
 
 I18N = Path(__file__).resolve().parents[1] / "docs" / "i18n"  # dev repo only, not exported

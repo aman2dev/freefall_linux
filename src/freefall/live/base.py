@@ -17,6 +17,10 @@ from ..types import Frame, ToolSpec
 # Keys: in_text, in_audio, in_image, out_text, out_audio.
 PRICES: dict[str, dict[str, float]] = {
     "gemini-4-live": dict(in_text=0.75, in_audio=3.00, in_image=1.00, out_text=4.50, out_audio=12.00),
+    # Text-streaming Live model. Paid tier through 2026-12-31; $2/$10 from 2027-01-01.
+    "gemini-robotics-er-2-streaming-preview": dict(
+        in_text=1.00, in_audio=1.00, in_image=1.00, out_text=5.00, out_audio=0.00
+    ),
     "gpt-realtime-2.1": dict(in_text=4.00, in_audio=32.00, in_image=5.00, out_text=24.00, out_audio=64.00),
     "gpt-realtime-2.1-mini": dict(in_text=0.60, in_audio=10.00, in_image=0.80, out_text=2.40, out_audio=20.00),
     "qwen3.8-omni-flash-realtime": dict(in_text=0.23, in_audio=0.93, in_image=0.23, out_text=0.70, out_audio=1.87),

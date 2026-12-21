@@ -358,8 +358,10 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
             assert c["line"] == 'done "new"' and c["seq"] == 18
             await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
             await until(ws, "task.updated", state="done")
-            # The replanned turn saw the stale_target feedback.
-            assert "stale_target" in planner.calls[1]["messages"][1].content
+            # The replanned turn saw the stale_target feedback and knows a
+            # finished result can be reported as done alone.
+            context = planner.calls[1]["messages"][1].content
+            assert "stale_target" in context and "done alone" in context
 
     asyncio.run(run())
 

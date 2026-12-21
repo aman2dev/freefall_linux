@@ -266,6 +266,7 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        self.speech_warm = None  # local speech model loading on the first mic chunk
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -463,6 +464,51 @@ class Session:
         except Exception as exc:
             log(f"provider warm-up skipped: {type(exc).__name__}")
 
+    def warm_speech(self):
+        """Start loading the local speech model when push to talk begins, so
+        the release does not wait for the whole load. It is released again as
+        soon as the transcription (or a cancelled recording) is over."""
+        if not is_local(self.cfg.stt):
+            return
+        if self.speech_warm is not None and not self.speech_warm.done():
+            return
+        from ..audio import local_speech
+
+        if local_speech.problem(self.cfg.stt):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self.speech_warm = loop.create_task(self._warm_speech())
+
+    async def _warm_speech(self):
+        try:
+            await make_stt(self.cfg.stt, self.cfg).warm()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log(f"speech warm-up skipped: {type(exc).__name__}")
+
+    async def release_speech(self):
+        """Unload the local speech model so its RAM is returned after use."""
+        if not is_local(self.cfg.stt):
+            return
+        from ..audio import local_speech
+
+        try:
+            await asyncio.to_thread(local_speech.unload)
+        except Exception:
+            pass
+
+    def release_speech_soon(self):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.release_speech())
+        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
         if not math.isfinite(ts) or ts < 0:
@@ -485,6 +531,8 @@ class Session:
                 self.drop_audio()
                 self.audio_overflow = True
                 return
+            if not self.audio:
+                self.warm_speech()
             self.audio.extend(payload)
             self.feed_early(payload)
             return
@@ -543,10 +591,13 @@ class Session:
 
     def drop_audio(self):
         """Discard the push to talk recording so far, and its early transcription."""
+        had_audio = bool(self.audio)
         self.audio.clear()
         if self.early is not None:
             self.early.cancel()
             self.early = None
+        if had_audio:
+            self.release_speech_soon()
 
     def feed_early(self, payload):
         if self.early is None:
@@ -614,6 +665,9 @@ class Session:
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
             await self.emit("error", code="audio", message=failure or _transcription_error(self.cfg.stt, exc))
+        finally:
+            # Covers early/silence/cancel paths where no transcription ran.
+            await self.release_speech()
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
@@ -737,7 +791,11 @@ class Session:
                 # The client already has a live.state with the reason; keep the
                 # session open so it can retry. Direct callers (bench) still get it.
                 with suppress(LiveStartError):
-                    await self.live_start(d.get("provider"), speak=d.get("speak") is True)
+                    await self.live_start(
+                        d.get("provider"),
+                        speak=d.get("speak") is True,
+                        voice_consent=d.get("voice_consent") is True,
+                    )
             case "live.stop":
                 await self.live_stop()
             case "ax.result":
@@ -1222,7 +1280,7 @@ class Session:
             return False
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
 
-    async def live_start(self, provider=None, speak=False):
+    async def live_start(self, provider=None, speak=False, voice_consent=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, make_backend
 
         if self.live is not None or self.guard_tripped():
@@ -1240,16 +1298,17 @@ class Session:
                 log(f"refused live.start: {exc}")
                 await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
                 raise LiveStartError(str(exc)) from None
-        if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
+        if voice_stays_local(cfg) and split_spec(spec)[0] != "fake" and not voice_consent:
             # Live streams the microphone to its model; "voice stays on this
-            # Mac" (stt = whisper-local) rules that out, so refuse in code.
+            # Mac" (stt = whisper-local) rules that out unless the user
+            # explicitly chose Live for this session.
             await self.emit(
                 "live.state",
                 on=False,
                 provider=spec,
                 error="Voice stays on this Mac is on: Live mode would stream your voice to its model",
             )
-            raise ValueError("live mode is off while voice stays on this Mac")
+            raise LiveStartError("live mode is off while voice stays on this Mac")
         backend = None
         try:
             backend = make_backend(spec, cfg, silence_ms=cfg.live_silence_ms)

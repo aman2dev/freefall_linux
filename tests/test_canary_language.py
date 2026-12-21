@@ -44,13 +44,32 @@ def test_canary_uses_supported_language_or_system_default(runtime, code, expecte
     assert runtime.load_model.return_value.recognize.call_args.kwargs["language"] == expected
 
 
-def test_preloaded_model_does_not_keep_another_requests_language(runtime):
-    local_speech._run(CANARY, None)
+def test_each_utterance_uses_its_language_and_releases_the_model(runtime):
     for code in ("fr", "es", "", "fr"):
         recognize(CANARY, code)
-    assert runtime.load_model.call_count == 1
+    # The model is loaded on demand and unloaded after each transcription, so
+    # every utterance loads it fresh with its own configured language.
+    assert runtime.load_model.call_count == 4
     calls = runtime.load_model.return_value.recognize.call_args_list
     assert [call.kwargs["language"] for call in calls] == ["fr", "es", "en", "fr"]
+    assert local_speech._model is None
+
+
+def test_warm_keeps_the_model_until_unload(runtime):
+    local_speech._run(CANARY, None)
+    assert local_speech._model is not None
+    assert runtime.load_model.call_count == 1
+    # A transcription reuses the warmed model, then frees it.
+    assert local_speech._run(CANARY, PCM) == "test"
+    assert runtime.load_model.call_count == 1
+    assert local_speech._model is None
+
+
+def test_unload_releases_a_warmed_model(runtime):
+    local_speech._run(CANARY, None)
+    assert local_speech._model is not None
+    local_speech.unload()
+    assert local_speech._model is None
 
 
 @pytest.mark.parametrize("spec", ["parakeet:v3", "whisper:small", "whisper:turbo"])

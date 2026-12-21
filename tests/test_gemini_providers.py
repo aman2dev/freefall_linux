@@ -794,6 +794,35 @@ def test_computer_use_thinking_defaults_and_400_retry():
     assert p.thinking_level is None
 
 
+def test_live_default_is_text_only_minimal_thinking(monkeypatch):
+    from freefall.live import DEFAULT_LIVE
+    from freefall.live.gemini import GeminiLiveBackend, create as create_live_backend
+
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    cfg = Config()
+    assert cfg.live_provider == DEFAULT_LIVE == "gemini-live:gemini-robotics-er-2-streaming-preview"
+    live = create_live_backend("", cfg)
+    assert live.model == "gemini-robotics-er-2-streaming-preview"
+    assert live.config.response_modalities == ("TEXT",)
+    assert live.config.output_audio_transcription is False
+    assert live.config.input_audio_transcription is True
+    assert live.config.thinking_level == "MINIMAL"
+    assert live.config.media_resolution == "MEDIA_RESOLUTION_LOW"
+
+    setup = build_setup_message(live.model, live.config, tools=[ToolSpec("act", "Execute")])["setup"]
+    assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+    assert setup["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
+    assert setup["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_LOW"
+    assert "outputAudioTranscription" not in setup
+    assert setup["inputAudioTranscription"] == {}
+    assert "behavior" not in setup["tools"][0]["functionDeclarations"][0]
+
+    # Native-audio Live models reject TEXT and keep output transcription.
+    native = GeminiLiveBackend(model="gemini-4-live", api_key="k")
+    assert native.config.response_modalities == ("AUDIO",)
+    assert native.config.output_audio_transcription is True
+
+
 def test_live_setup_non_blocking_tools_for_deeper_thinking():
     tools = [ToolSpec("act", "Execute an action")]
     msg_low = build_setup_message("gemini-4-live", LiveSessionConfig(thinking_level="LOW"), tools=tools)

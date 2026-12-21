@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from freefall.config import Config
+from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import Session
 from freefall.types import Frame
@@ -106,3 +107,33 @@ def test_app_skips_just_the_repeated_line_and_finishes_the_check(rest):
             await s.close()
 
     asyncio.run(run())
+
+
+def test_opening_a_site_never_opens_it_twice_or_launches_the_browser_too():
+    script = 'open "https://www.youtube.com"\nopen "Brave"\nopen "https://www.youtube.com/"\n'
+    brain, provider, _, _ = _live(
+        [script, 'done "opened"\n'],
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        early_done_threshold=None,
+    )
+    result = asyncio.run(brain.run("open YouTube for me"))
+    opens = [t for t in result.timings if t.command.startswith("open ")]
+    assert [t.extra["verdict"] for t in opens] == ["allow", "deny", "deny"]
+    feedback = provider.calls[1]["messages"][1].content
+    assert "already opened in this task" in feedback
+    assert "default browser" in feedback
+    assert result.status == "done"
+
+
+def test_retrying_the_same_open_on_the_next_turn_is_skipped_not_stuck():
+    script_open = 'open "https://www.youtube.com"\n'
+    brain, provider, _, _ = _live(
+        [script_open, script_open, 'done "opened"\n'],
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        early_done_threshold=None,
+    )
+    result = asyncio.run(brain.run("open youtube"))
+    opens = [t for t in result.timings if t.command == script_open.strip()]
+    assert [t.extra["verdict"] for t in opens] == ["allow", "deny"]
+    assert "already opened in this task" in provider.calls[2]["messages"][1].content
+    assert result.status == "done"

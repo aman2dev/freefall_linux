@@ -132,7 +132,7 @@ def build_setup_message(
                 ]
             }
         ]
-    if cfg.output_audio_transcription:
+    if cfg.output_audio_transcription and "AUDIO" in cfg.response_modalities:
         setup["outputAudioTranscription"] = {}
     if cfg.input_audio_transcription:
         setup["inputAudioTranscription"] = {}
