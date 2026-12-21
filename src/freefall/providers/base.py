@@ -1,0 +1,122 @@
+"""Provider contract shared by every model adapter.
+
+A provider streams plain text. The brain parses complete command lines out of
+that text while the model is still writing, so adapters must yield text
+deltas as soon as they arrive and never buffer the whole reply.
+
+Adapter conventions (all providers, including the OpenAI ones):
+
+- Module exposes `create(model: str, config) -> Provider`. `config` is an
+  `freefall.config.Config`; use `config.api_key(vendor)` and
+  `config.base_url(vendor)` instead of reading env vars directly.
+- Set `self.timing` (a `StreamTiming`) at the start of every `stream()` call so
+  the brain can split transport time from inference time. Optional: the brain
+  falls back to first-token time if it is missing.
+- Use httpx directly. No vendor SDKs.
+- Never log or raise with the API key in the message.
+- An adapter that can see the same text twice (a retried turn, a reconnect
+  that resends, a tool call delivered again) yields `Delta`s: text with its
+  position in the reply and the attempt it belongs to. The brain then runs
+  each line once (`brain/stream_guard.py`). Plain `str` deltas are taken as
+  they come.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import AsyncIterator, Protocol, Sequence, runtime_checkable
+
+from ..types import Frame, Message, ToolSpec
+
+__all__ = [
+    "Frame",
+    "Message",
+    "ToolSpec",
+    "Provider",
+    "StreamTiming",
+    "ProviderError",
+    "Delta",
+]
+
+
+class Delta(str):
+    """A text delta that says where it belongs: `offset` is its position in
+    the reply's text for this `attempt`. A provider that starts the reply over
+    (a retried turn, a reconnect that resends) counts `attempt` up and starts
+    again at offset 0. The text is the str itself."""
+
+    offset: int
+    attempt: int
+
+    def __new__(cls, text: str, offset: int, attempt: int = 0) -> Delta:
+        d = super().__new__(cls, text)
+        d.offset = offset
+        d.attempt = attempt
+        return d
+
+
+class ProviderError(RuntimeError):
+    """Raised for HTTP or protocol errors. The message is scrubbed of
+    configured keys and token shapes (`freefall.redact`) as a backstop;
+    adapters should still never put a key in it."""
+
+    def __init__(self, *args: object) -> None:
+        from ..redact import redact
+
+        super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
+
+
+def unreadable_reply(exc: BaseException) -> bool:
+    """The model server ended the stream because it could not parse the
+    model's own reply (public #1060): Ollama runs its Qwen tool-call parser
+    over every reply, even with no tools sent, and a line that looks like
+    `<tool_call>` XML ends the stream with an error event such as "XML syntax
+    error on line 3: unexpected EOF" ("qwen tool call parsing failed" in its
+    log). The request itself was fine, so planning the turn once more can
+    work. Any other provider error is not this."""
+    if not isinstance(exc, ProviderError):
+        return False
+    text = str(exc).lower()
+    return "xml syntax error" in text or "tool call parsing failed" in text
+
+
+@dataclass
+class StreamTiming:
+    """Wall-clock marks (time.monotonic seconds) for one streamed request."""
+
+    request_start: float = field(default_factory=time.monotonic)
+    headers_at: float | None = None  # response headers received (transport done)
+    first_token_at: float | None = None  # first non-empty text delta
+    done_at: float | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def mark_headers(self) -> None:
+        if self.headers_at is None:
+            self.headers_at = time.monotonic()
+
+    def mark_token(self) -> None:
+        if self.first_token_at is None:
+            self.first_token_at = time.monotonic()
+
+    def mark_done(self) -> None:
+        self.done_at = time.monotonic()
+
+
+@runtime_checkable
+class Provider(Protocol):
+    name: str  # "openai:gpt-6.1-terra"
+    supports_images: bool
+    supports_audio_in: bool
+
+    def stream(
+        self,
+        messages: list[Message],
+        *,
+        images: Sequence[Frame] = (),
+        tools: Sequence[ToolSpec] = (),
+        max_tokens: int = 800,
+    ) -> AsyncIterator[str]:
+        """Yield text deltas. Implemented as `async def ... yield`."""
+        ...
