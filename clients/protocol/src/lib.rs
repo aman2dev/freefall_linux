@@ -9,6 +9,7 @@
 
 pub mod brain;
 
+use brain::{LiveActivity, LiveState, LiveTranscript, SafetyEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -96,8 +97,8 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::AX_QUERY,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// Capabilities this skeleton implements. `voice.out`, `draw` and `draw.visible` come later.
+pub const CAPABILITIES: [&str; 3] = ["ax.query", "ax.elements", "live"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -410,11 +411,16 @@ pub enum BrainEvent {
     SessionCreated(SessionCreated),
     Label(LabelUpdated),
     Commands(Commands),
+    SafetyStarted(SafetyEvent),
+    SafetyFinished(SafetyEvent),
     ConfirmRequest(ConfirmRequest),
     Say(Say),
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
+    LiveActivity(LiveActivity),
     Other(String),
 }
 
@@ -438,11 +444,16 @@ impl BrainEvent {
                 }
                 BrainEvent::Commands(batch)
             }
+            ev::SAFETY_STARTED => BrainEvent::SafetyStarted(data(&env)?),
+            ev::SAFETY_FINISHED => BrainEvent::SafetyFinished(data(&env)?),
             ev::CONFIRM_REQUEST => BrainEvent::ConfirmRequest(data(&env)?),
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -501,5 +512,28 @@ mod tests {
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
         );
+    }
+
+    #[test]
+    fn parses_safety_preview_and_withdrawal() {
+        let started = r#"{"type":"computer.safety.started","id":"e","session":"s","ts":1,
+            "data":{"cmd_id":"c1","target":{"x":10,"y":20,"display":1},"frame_seq":4}}"#;
+        match BrainEvent::parse(started).unwrap() {
+            BrainEvent::SafetyStarted(ev) => {
+                assert_eq!(ev.cmd_id, "c1");
+                assert_eq!(ev.frame_seq, Some(4));
+                assert_eq!(ev.target.unwrap().x, 10.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        let finished = r#"{"type":"computer.safety.finished","id":"e","session":"s","ts":2,
+            "data":{"cmd_id":"c1","withdrawn":true}}"#;
+        match BrainEvent::parse(finished).unwrap() {
+            BrainEvent::SafetyFinished(ev) => {
+                assert_eq!(ev.cmd_id, "c1");
+                assert_eq!(ev.withdrawn, Some(true));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

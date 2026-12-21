@@ -208,6 +208,10 @@ pub struct LiveStart {
     /// Spoken replies are opt-in: anything but true keeps the voice silent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speak: Option<bool>,
+    /// The user explicitly chose Live, so the microphone may stream to the
+    /// Live model even when local speech-to-text is configured as fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_consent: Option<bool>,
 }
 
 /// One row of the accessibility table. Role and names are untrusted app text.
