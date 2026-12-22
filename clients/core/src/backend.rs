@@ -83,10 +83,27 @@ pub trait Input {
     }
 }
 
+/// How `open "name"` was resolved: `kind` is app, url, draft, folder or file;
+/// `opened_app` is the app's display name (used by Drive verification).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenInfo {
+    pub kind: &'static str,
+    pub opened_app: Option<String>,
+}
+
+/// Opens an app, folder or allowed link behind the core's `open` command.
+pub trait Launcher {
+    /// `target` is the Private-mode target app name, when the session is
+    /// bound to one: only that app may be opened. Errors use the brain's
+    /// codes (`open_not_found`, `off_target_app`, ...).
+    fn open(&mut self, name: &str, target: Option<&str>) -> Result<OpenInfo, String>;
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
+    pub launcher: Box<dyn Launcher>,
     pub probe: Box<dyn ProcessProbe>,
 }

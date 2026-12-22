@@ -208,6 +208,28 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
 }
 
 #[test]
+fn confirmations_can_be_approved_by_policy() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.confirm = ConfirmPolicy::Approve;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "press return", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+}
+
+#[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().extend([
@@ -818,10 +840,15 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
     let r = command(&mut brain, &mut c, open("Notepad", "background"));
     assert_eq!(r[0]["error"], json!("off_target_app"));
     let r = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
+    assert_eq!(r[0]["ok"], json!(true));
     assert_eq!(
-        r[0]["error"],
-        json!("bad_command: this client cannot open apps or folders yet")
+        r[0]["observed"],
+        json!({"via": "launcher", "open": "app", "opened_app": "fixtureapp"})
     );
+    assert_eq!(*h.opened.borrow(), ["fixtureapp.exe"]);
+    h.missing.borrow_mut().push("fixtureapp.exe".into());
+    let r = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
+    assert_eq!(r[0]["error"], json!("open_not_found"));
     assert!(h.posted.borrow().is_empty());
 }
 
@@ -898,4 +925,71 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
     let once = ["key_down shift", "key_up shift"];
     assert_eq!(posted, [once, once].concat(), "never `press a`");
+}
+
+#[test]
+fn live_mode_streams_ptt_audio_and_gates_frames() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _h) = fakes::backends(None);
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(ClientConfig::new("freefall-test/0.1"), client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    let caps = create["capabilities"].as_array().unwrap();
+    assert!(caps.iter().any(|v| v == "live"), "{create}");
+    assert!(!c.frames_active());
+
+    c.start_live(None, false).unwrap();
+    assert_eq!(brain.expect("live.start"), json!({"voice_consent": true}));
+    brain.say(
+        "live.state",
+        json!({"on": true, "provider": "gemini-live:test", "fps": 1, "audio_rate": 24000}),
+    );
+    c.pump(T).unwrap();
+    assert!(c.live_active());
+    assert_eq!(c.live_provider(), Some("gemini-live:test"));
+    assert_eq!(c.live_fps(), Some(1.0));
+    assert_eq!(c.live_audio_rate(), Some(24000));
+    assert!(!c.frames_active());
+
+    // PTT recording streams mic chunks and opens the frame gate; stopping
+    // does not send the local `input.audio.end` while Live is active.
+    c.overlay_recording(true);
+    assert!(c.frames_active());
+    c.send_audio(&[0u8; 320]).unwrap();
+    let (kind, data) = brain.next();
+    assert_eq!(kind, "media");
+    assert_eq!(data["kind"], 2);
+    c.overlay_recording(false);
+    c.send_audio_end().unwrap();
+    assert!(brain.idle(), "no input.audio.end while Live is active");
+
+    // Once the short post-audio hold expires, only server VAD speech keeps
+    // frames flowing.
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(!c.frames_active());
+    brain.say("live.activity", json!({"who": "user", "active": true}));
+    c.pump(T).unwrap();
+    assert!(c.frames_active());
+    brain.say("live.transcript", json!({"role": "user", "text": "open it", "final": true}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        c.live_transcripts.last().unwrap(),
+        &("user".to_string(), "open it".to_string(), true)
+    );
+    brain.say("live.activity", json!({"who": "user", "active": false}));
+    c.pump(T).unwrap();
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(!c.frames_active());
+
+    // After Live stops, stopping PTT ends local audio again; the brain also
+    // gets `live.stop` explicitly.
+    brain.say("live.state", json!({"on": false, "provider": "gemini-live:test"}));
+    c.pump(T).unwrap();
+    assert!(!c.live_active());
+    c.send_audio_end().unwrap();
+    assert_eq!(brain.expect("input.audio.end"), json!({}));
+    c.stop_live().unwrap();
+    assert_eq!(brain.expect("live.stop"), json!({}));
 }

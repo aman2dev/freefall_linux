@@ -10,6 +10,7 @@ pub mod backend;
 pub mod fakes;
 pub mod lines;
 pub mod media;
+pub mod overlay;
 pub mod plan;
 pub mod privacy;
 pub use freefall_protocol as protocol;
@@ -17,5 +18,7 @@ pub mod runner;
 pub mod safety;
 pub mod session;
 pub mod transport;
+#[cfg(unix)]
+pub mod voice;
 
 pub use session::{Client, ClientConfig};

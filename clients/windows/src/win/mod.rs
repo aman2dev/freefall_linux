@@ -8,7 +8,7 @@ pub mod jpeg;
 pub mod monitor;
 pub mod probe;
 
-use freefall_client_core::backend::Backends;
+use freefall_client_core::backend::{Backends, Launcher, OpenInfo};
 use freefall_client_core::privacy::TargetBinding;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -43,6 +43,15 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
         capture: Box::new(capture::WinCapture::new(target)?),
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
+        launcher: Box::new(UnsupportedLauncher),
         probe: Box::new(probe::WinProbe),
     })
+}
+
+struct UnsupportedLauncher;
+
+impl Launcher for UnsupportedLauncher {
+    fn open(&mut self, _name: &str, _target: Option<&str>) -> Result<OpenInfo, String> {
+        Err("open_not_found".into())
+    }
 }

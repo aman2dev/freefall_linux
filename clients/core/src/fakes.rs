@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, Launcher, OpenInfo};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -163,6 +163,38 @@ impl FakeInput {
     }
 }
 
+#[derive(Default)]
+pub struct FakeLauncher {
+    /// Names passed to successful opens.
+    pub opened: Rc<RefCell<Vec<String>>>,
+    /// Names `open` should refuse with `open_not_found`.
+    pub missing: Rc<RefCell<Vec<String>>>,
+}
+
+impl Launcher for FakeLauncher {
+    fn open(&mut self, name: &str, target: Option<&str>) -> Result<OpenInfo, String> {
+        let norm = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
+        if let Some(t) = target
+            && norm(name) != norm(t)
+        {
+            return Err("off_target_app".into());
+        }
+        if self.missing.borrow().iter().any(|m| norm(m) == norm(name)) {
+            return Err("open_not_found".into());
+        }
+        self.opened.borrow_mut().push(name.to_string());
+        let app = name.trim().trim_end_matches(".exe");
+        Ok(OpenInfo {
+            kind: "app",
+            opened_app: Some(if app.is_empty() {
+                name.trim().to_string()
+            } else {
+                app.to_string()
+            }),
+        })
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct FakeProbe {
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
@@ -184,6 +216,8 @@ pub struct FakeHandles {
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub opened: Rc<RefCell<Vec<String>>>,
+    pub missing: Rc<RefCell<Vec<String>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
@@ -203,6 +237,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     }
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
+    let launcher = FakeLauncher::default();
     let handles = FakeHandles {
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
@@ -212,6 +247,8 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        opened: launcher.opened.clone(),
+        missing: launcher.missing.clone(),
         alive: probe.alive.clone(),
     };
     (
@@ -219,6 +256,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
             capture: Box::new(capture),
             ax: Box::new(ax),
             input: Box::new(input),
+            launcher: Box::new(launcher),
             probe: Box::new(probe),
         },
         handles,

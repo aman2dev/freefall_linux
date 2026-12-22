@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
 use crate::fakes;
+use crate::overlay::OverlayObserver;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::safety::ConfirmPolicy;
 use crate::session::{Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
@@ -27,6 +29,16 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// Stay connected and accept push-to-talk microphone recordings on a
+    /// local control socket (Linux).
+    pub voice: bool,
+    pub voice_socket: Option<String>,
+    /// Start the brain's Live session for this connection.
+    pub live: bool,
+    /// Explicit consent for real Drive-mode input (`--allow-drive`).
+    pub allow_drive: bool,
+    /// Answer for `confirm.request` in this headless client.
+    pub confirm: ConfirmPolicy,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +49,11 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        voice: false,
+        voice_socket: None,
+        live: false,
+        allow_drive: false,
+        confirm: ConfirmPolicy::Deny,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -47,21 +64,27 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--voice" => a.voice = true,
+            "--voice-socket" => a.voice_socket = Some(value()?),
+            "--live" => a.live = true,
+            "--allow-drive" => a.allow_drive = true,
+            "--confirm" => {
+                a.confirm = match value()?.to_ascii_lowercase().as_str() {
+                    "yes" | "approve" | "true" | "allow" => ConfirmPolicy::Approve,
+                    "no" | "deny" | "false" => ConfirmPolicy::Deny,
+                    _ => return Err("--confirm takes yes or no".into()),
+                }
+            }
             "--fake" => a.fake = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Drive posts real keyboard and pointer input. It needs explicit consent
+    // from this invocation (`--allow-drive`) and the brain's own consent
+    // (`FREEFALL_DRIVE_ALLOWED=1` or the app owner).
+    if a.mode == Mode::Drive && !a.allow_drive {
+        return Err("drive mode needs explicit consent: pass --allow-drive".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
@@ -69,8 +92,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--allow-drive] [--confirm yes|no] [--seconds N] [--voice] [--voice-socket PATH] [--live]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -126,6 +148,8 @@ pub struct RunHooks {
     /// between brain messages and before every command (Esc twice stops
     /// everything, other input takes over).
     pub user_events: UserMonitor,
+    /// Optional visual overlay (Linux Drop cursor + HUD).
+    pub observer: Option<Box<dyn OverlayObserver>>,
 }
 
 impl RunHooks {
@@ -134,6 +158,7 @@ impl RunHooks {
         RunHooks {
             target: FAKE_TARGET,
             user_events: Box::new(Vec::new),
+            observer: None,
         }
     }
 }
@@ -165,15 +190,22 @@ pub fn run_with_output(
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
+    let RunHooks {
+        target,
+        user_events,
+        observer,
+    } = hooks;
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.drive_consent = a.allow_drive;
+    cfg.confirm = a.confirm;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
             match backends.capture.displays().as_slice() {
                 [] => return Err("no display".into()),
                 [only] => only.id,
-                displays => private_display(hooks.target, displays, &backends.capture.windows())
+                displays => private_display(target, displays, &backends.capture.windows())
                     .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
             }
         } else {
@@ -181,37 +213,78 @@ pub fn run_with_output(
         };
         cfg.scope = CaptureScope::Private {
             display,
-            binding: hooks.target,
+            binding: target,
             name: name.clone(),
         };
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
-    c.set_user_monitor(hooks.user_events);
+    let has_overlay = observer.is_some();
+    if let Some(observer) = observer {
+        c.set_observer(observer);
+    }
+    c.set_user_monitor(user_events);
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
-    c.capture_once()?;
-    let outcome = match &a.text {
-        None => Ok(()), // a connection check
-        Some(text) => {
+    c.overlay_log("info", "Connected to Freefall");
+    if a.live {
+        c.start_live(None, false)?;
+        c.overlay_log("info", "Starting Live mode");
+    }
+    let voice = a.voice;
+    let outcome = if voice {
+        if let Some(text) = &a.text {
+            c.capture_once()?;
             c.send_text(text)?;
-            let start = Instant::now();
-            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+        }
+        #[cfg(unix)]
+        {
+            crate::voice::run_voice_loop(&mut c, a.voice_socket.as_deref(), &mut output)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &mut output;
+            Err("voice input is available on Linux only".into())
+        }
+    } else {
+        match &a.text {
+            None => Ok(()), // a connection check
+            Some(text) => {
+                c.capture_once()?;
+                c.send_text(text)?;
+                let start = Instant::now();
+                wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+            }
         }
     };
+    if a.live {
+        let _ = c.stop_live();
+    }
+    if has_overlay && outcome.is_ok() && !voice {
+        // Let the Drop cursor finish its flight and show the Done state
+        // before the overlay closes with the client.
+        std::thread::sleep(Duration::from_millis(1000));
+    }
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
-    for r in &c.results {
-        output(format!(
-            "{} ok={} {}",
-            r.cmd_id,
-            r.ok,
-            r.error.as_deref().unwrap_or_default()
-        ));
-    }
-    for s in &c.said {
-        output(format!("say: {s}"));
+    if !voice {
+        for r in &c.results {
+            output(format!(
+                "{} ok={} {}",
+                r.cmd_id,
+                r.ok,
+                r.error.as_deref().unwrap_or_default()
+            ));
+        }
+        for s in &c.said {
+            output(format!("say: {s}"));
+        }
+        for (role, text, is_final) in &c.live_transcripts {
+            if *is_final {
+                output(format!("{role}: {text}"));
+            }
+        }
     }
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
@@ -232,6 +305,7 @@ fn wait_for_task<T: Transport>(
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
+    let mut was_active = false;
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -257,10 +331,15 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+        // Screen frames only while a command or task runs, plus a short hold
+        // after; one immediately on becoming active, then at most one per
+        // second (the Live video cap).
+        let active = c.frames_active();
+        if active && (!was_active || now.saturating_sub(last_frame) >= Duration::from_secs(1)) {
             c.capture_once()?;
             last_frame = elapsed();
         }
+        was_active = active;
     }
     Err(TASK_TIMEOUT.into())
 }
@@ -324,6 +403,14 @@ mod tests {
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert!(parse_args(&s(&["--allow-drive", "--mode", "drive"])).is_ok());
+        assert_eq!(
+            parse_args(&s(&["--mode", "drive", "--allow-drive", "--confirm", "yes"]))
+                .unwrap()
+                .confirm,
+            ConfirmPolicy::Approve
+        );
+        assert!(parse_args(&s(&["--confirm", "maybe"])).is_err());
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
         assert_eq!(
@@ -333,5 +420,8 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+        let voice = parse_args(&s(&["--voice", "--voice-socket", "/tmp/v.sock"])).unwrap();
+        assert!(voice.voice && voice.voice_socket.as_deref() == Some("/tmp/v.sock"));
+        assert!(parse_args(&s(&["--voice-socket"])).is_err());
     }
 }
