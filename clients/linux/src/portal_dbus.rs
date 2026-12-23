@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use zbus::blocking::Connection;
@@ -166,6 +166,21 @@ impl Portal {
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
+        if remote {
+            let want = portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER;
+            let devices = results
+                .get("devices")
+                .and_then(|v| match &**v {
+                    Value::U32(n) => Some(*n),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            if devices & want != want {
+                return Err(
+                    "the portal dialog did not allow remote input: turn on \"Allow Remote Interaction\" and click Share".into(),
+                );
+            }
+        }
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
         if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
@@ -406,12 +421,66 @@ impl Capture for PortalCapture {
 /// compositor's dialog).
 pub struct RemoteInput {
     session: Rc<PortalSession>,
+    held: Held,
 }
 
 impl RemoteInput {
     pub fn new(session: Rc<PortalSession>) -> Self {
-        RemoteInput { session }
+        RemoteInput {
+            session,
+            held: Held::default(),
+        }
     }
+}
+
+/// The offset subtracted from global points to get the stream's own logical
+/// coordinates. A window stream is its own display (origin 0,0) in
+/// `PortalCapture`, so it never offsets; a monitor stream is offset by its
+/// position in the compositor's logical space.
+fn pointer_origin(stream: &portal::Stream) -> [i32; 2] {
+    if stream.source_type == Some(portal::SOURCE_WINDOW) {
+        [0, 0]
+    } else {
+        stream.position.unwrap_or([0, 0])
+    }
+}
+
+fn post_events(s: &PortalSession, events: &[PlannedEvent]) -> Result<(), String> {
+    let handle = ObjectPath::from(&s.handle);
+    let origin = pointer_origin(&s.stream);
+    for op in input::ops(events)? {
+        match op {
+            Op::Motion { x, y } => s.notify(
+                "NotifyPointerMotionAbsolute",
+                &(
+                    &handle,
+                    Options::new(),
+                    s.stream.node,
+                    x - origin[0] as f64,
+                    y - origin[1] as f64,
+                ),
+            )?,
+            Op::Button { button, press } => s.notify(
+                "NotifyPointerButton",
+                &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
+            )?,
+            Op::Scroll { x_button, count } => {
+                let axis: u32 = if x_button >= 6 { 1 } else { 0 };
+                let steps = if x_button == 4 || x_button == 6 {
+                    -(count as i32)
+                } else {
+                    count as i32
+                };
+                s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
+            }
+            Op::Key { keysym, press } => s.notify(
+                "NotifyKeyboardKeysym",
+                &(&handle, Options::new(), keysym as i32, press as u32),
+            )?,
+            Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
+        }
+    }
+    Ok(())
 }
 
 impl Input for RemoteInput {
@@ -428,42 +497,43 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
-        let s = &self.session;
-        let handle = ObjectPath::from(&s.handle);
-        let origin = s.stream.position.unwrap_or([0, 0]);
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => s.notify(
-                    "NotifyPointerMotionAbsolute",
-                    &(
-                        &handle,
-                        Options::new(),
-                        s.stream.node,
-                        x - origin[0] as f64,
-                        y - origin[1] as f64,
-                    ),
-                )?,
-                Op::Button { button, press } => s.notify(
-                    "NotifyPointerButton",
-                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
-                )?,
-                Op::Scroll { x_button, count } => {
-                    let axis: u32 = if x_button >= 6 { 1 } else { 0 };
-                    let steps = if x_button == 4 || x_button == 6 {
-                        -(count as i32)
-                    } else {
-                        count as i32
-                    };
-                    s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
-                }
-                Op::Key { keysym, press } => s.notify(
-                    "NotifyKeyboardKeysym",
-                    &(&handle, Options::new(), keysym as i32, press as u32),
-                )?,
-                Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
+        let s = self.session.clone();
+        for event in events {
+            if let Err(err) = post_events(&s, std::slice::from_ref(event)) {
+                let _ = self.release_all();
+                return Err(err);
             }
+            self.held.apply(event);
         }
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        let names = self.held.names();
+        let events = self.held.release_events();
+        if events.is_empty() {
+            return Ok(names);
+        }
+        let s = self.session.clone();
+        post_events(&s, &events)?;
+        self.held.clear();
+        Ok(names)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        let names = self.held.names();
+        let events = self.held.let_go_events();
+        if events.is_empty() {
+            return Ok(names);
+        }
+        let s = self.session.clone();
+        post_events(&s, &events)?;
+        self.held.clear();
+        Ok(names)
     }
 }
 

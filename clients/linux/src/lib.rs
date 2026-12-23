@@ -32,7 +32,10 @@ pub mod ax;
 pub mod display;
 pub mod input;
 pub mod keysyms;
+pub mod launcher;
 pub mod monitor;
+#[cfg(target_os = "linux")]
+pub mod overlay;
 pub mod pixels;
 pub mod portal;
 pub mod proc;
@@ -67,7 +70,7 @@ pub fn disclosure(a: &Args) -> String {
     };
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
-         Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
+         Press Esc twice to stop everything (on Wayland: Ctrl+Alt+Escape or the stop shortcut you installed).",
         a.brain
     )
 }
@@ -78,6 +81,10 @@ pub struct Real {
     pub backends: Backends,
     pub target: Option<TargetBinding>,
     pub monitor: Option<ChannelMonitor>,
+    /// Owns the local stop socket file on Wayland without GlobalShortcuts,
+    /// deleting it when the run ends.
+    #[cfg(unix)]
+    pub stop_socket: Option<monitor::StopSocketGuard>,
 }
 
 /// Acting modes need a way for the user to stop the agent.
@@ -86,7 +93,7 @@ pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<Ch
         Some(m) => Ok(m),
         None if mode.posts_nothing() => Ok(ChannelMonitor::idle()),
         None => Err(format!(
-            "{} mode needs a way to stop the agent (Esc twice on X11, a bound stop shortcut on Wayland), and none is available",
+            "{} mode needs a way to stop the agent (Esc twice on X11; Ctrl+Alt+Escape on Wayland), and none is available",
             mode.as_str()
         )),
     }
@@ -100,6 +107,7 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
+        observer: overlay::spawn(),
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
@@ -208,10 +216,13 @@ mod linux {
                         capture: Box::new(capture),
                         ax: ax_backend(atspi),
                         input,
+                        launcher: Box::new(launcher::LinuxLauncher),
                         probe: Box::new(ProcProbe),
                     },
                     target,
                     monitor,
+                    #[cfg(unix)]
+                    stop_socket: None,
                 })
             }
             DisplayServer::Wayland => {
@@ -228,17 +239,32 @@ mod linux {
                 } else {
                     Box::new(input::ElementsOnly)
                 };
-                // No bound stop shortcut means no monitor: acting modes are refused.
-                let monitor = portal_dbus::start_shortcut_monitor(tx).ok().map(|_| monitor);
+                // Prefer the compositor's GlobalShortcuts portal; compositors
+                // without it (GNOME 46) fall back to the local stop socket
+                // driven by the GNOME custom shortcut (freefall-stop.py).
+                let mut stop_socket = None;
+                let monitor = match portal_dbus::start_shortcut_monitor(tx.clone()) {
+                    Ok(()) => Some(monitor),
+                    Err(_) => match crate::monitor::start_socket_monitor(tx) {
+                        Ok(guard) => {
+                            stop_socket = Some(guard);
+                            Some(monitor)
+                        }
+                        Err(_) => None,
+                    },
+                };
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
                         ax: ax_backend(atspi),
                         input,
+                        launcher: Box::new(launcher::LinuxLauncher),
                         probe: Box::new(ProcProbe),
                     },
                     target,
                     monitor,
+                    #[cfg(unix)]
+                    stop_socket,
                 })
             }
         }

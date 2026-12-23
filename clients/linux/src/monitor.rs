@@ -8,7 +8,9 @@
 //!
 //! Wayland: a client can not see global keys. The GlobalShortcuts portal
 //! binds a stop shortcut the user confirms in the compositor; any activation
-//! stops everything at once.
+//! stops everything at once. Compositors without that portal (GNOME 46) use
+//! the local stop socket instead: a GNOME custom shortcut runs a tiny helper
+//! that connects to it, and the monitor reports the same stop signal.
 //!
 //! The OS side runs on its own thread and sends here through a channel.
 
@@ -75,6 +77,89 @@ pub fn bound_trigger(shortcuts: &[(String, String)]) -> Result<String, String> {
         .find(|(id, trigger)| id == STOP_SHORTCUT_ID && !trigger.trim().is_empty())
         .map(|(_, trigger)| trigger.trim().to_string())
         .ok_or_else(|| "the compositor bound no keys to the stop shortcut".into())
+}
+
+/// Local stop socket path: `FREEFALL_STOP_SOCKET`, else
+/// `$XDG_RUNTIME_DIR/freefall-stop.sock`, else `/tmp/freefall-stop.sock`.
+#[cfg(unix)]
+pub fn stop_socket_path() -> std::path::PathBuf {
+    if let Ok(explicit) = std::env::var("FREEFALL_STOP_SOCKET")
+        && !explicit.trim().is_empty()
+    {
+        return std::path::PathBuf::from(explicit.trim());
+    }
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir).join("freefall-stop.sock"),
+        _ => std::path::PathBuf::from("/tmp/freefall-stop.sock"),
+    }
+}
+
+/// Removes the local stop socket when the run ends, even though the listener
+/// thread is detached (the process may exit before that thread unwinds).
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct StopSocketGuard {
+    path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for StopSocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Listen on a local Unix socket and report `Signal::Stop` for every
+/// connection. This is the GNOME 46 fallback when the compositor has no
+/// GlobalShortcuts portal; the `freefall-stop.py` shortcut helper connects to
+/// it.
+#[cfg(unix)]
+pub fn start_socket_monitor(tx: Sender<Signal>) -> Result<StopSocketGuard, String> {
+    start_socket_monitor_at(stop_socket_path(), tx)
+}
+
+#[cfg(unix)]
+pub fn start_socket_monitor_at(path: std::path::PathBuf, tx: Sender<Signal>) -> Result<StopSocketGuard, String> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("stop socket dir {}: {e}", parent.display()))?;
+    }
+    if path.exists() {
+        if UnixStream::connect(&path).is_ok() {
+            return Err(format!("another Freefall stop socket is active at {}", path.display()));
+        }
+        let _ = fs::remove_file(&path);
+    }
+    let listener = UnixListener::bind(&path).map_err(|e| format!("stop socket {}: {e}", path.display()))?;
+    let owned = StopSocketGuard { path: path.clone() };
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    std::thread::Builder::new()
+        .name("freefall-stop-socket".into())
+        .spawn(move || {
+            let guard = path.clone();
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(_stream) => {
+                        // Any connection to the stop socket is a stop request;
+                        // do not wait for the helper's bytes (a bare connect
+                        // must not block later requests).
+                        if tx.send(Signal::Stop).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = fs::remove_file(guard);
+        })
+        .map_err(|err| format!("stop socket thread: {err}"))?;
+    Ok(owned)
 }
 
 /// Two Escape presses at the same instant: the core arbiter's "Esc twice",
@@ -221,6 +306,35 @@ mod tests {
         for _ in 0..5 {
             assert!(m.drain().is_empty(), "no disconnect, no Esc twice");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_local_stop_socket_sends_a_stop() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let path = std::env::temp_dir().join(format!("freefall-stop-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (mut m, tx) = ChannelMonitor::new();
+        let guard = start_socket_monitor_at(path.clone(), tx).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.write_all(b"stop\n").unwrap();
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            events.extend(m.drain());
+            if !events.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(events.len(), 2, "a stop socket connection is Esc twice");
+        assert!(kills(&events, &mut InputArbiter::new()));
+        drop(guard);
+        assert!(!path.exists(), "the stop socket file is removed when its guard drops");
     }
 
     #[test]

@@ -223,6 +223,19 @@ impl PipeWireFrames {
             })
             .map_err(|e| format!("pipewire thread: {e}"))?;
         ready_rx.recv().map_err(|_| "pipewire thread ended".to_string())??;
+        // session.create uses the frame size for the display, so wait for the
+        // compositor's first buffer instead of racing it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if latest.lock().map(|l| l.is_some()).unwrap_or(false) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = stop.send(());
+                return Err("pipewire: no frame from the compositor within 10 s".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         Ok(PipeWireFrames { latest, stop })
     }
 }

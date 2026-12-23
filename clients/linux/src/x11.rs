@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use x11rb::connection::{Connection, RequestConnection};
@@ -588,6 +588,7 @@ impl Capture for X11Capture {
 /// the focused window. Refuses while the user holds a modifier.
 pub struct XTestInput {
     x: X11,
+    held: Held,
 }
 
 impl XTestInput {
@@ -596,12 +597,24 @@ impl XTestInput {
             .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
             .map_err(e)?
             .ok_or("the X server lacks XTest")?;
-        Ok(XTestInput { x })
+        Ok(XTestInput {
+            x,
+            held: Held::default(),
+        })
     }
 
     fn user_holds_modifier(&self) -> Result<bool, String> {
         let keys = self.x.conn.query_keymap().map_err(e)?.reply().map_err(e)?.keys;
+        let our_keys: Vec<u32> = self
+            .held
+            .keys()
+            .iter()
+            .filter_map(|k| keysyms::keysym(k).ok())
+            .collect();
         for sym in keysyms::MODIFIERS {
+            if our_keys.contains(&sym) {
+                continue; // a modifier the agent itself holds is not the user's
+            }
             for (code, _) in self.x.keycodes_for(sym)? {
                 if keys[(code / 8) as usize] & (1 << (code % 8)) != 0 {
                     return Ok(true);
@@ -670,26 +683,9 @@ impl XTestInput {
         }
         Ok(())
     }
-}
 
-impl Input for XTestInput {
-    fn name(&self) -> &'static str {
-        "xtest"
-    }
-
-    fn post(
-        &mut self,
-        events: &[PlannedEvent],
-        mode: Mode,
-        target: Option<TargetBinding>,
-    ) -> Result<&'static str, String> {
-        if mode != Mode::Drive {
-            return input::ElementsOnly.post(events, mode, target);
-        }
-        if self.user_holds_modifier()? {
-            return Err("bad_command: the user holds a modifier key".into());
-        }
-        for op in input::ops(events)? {
+    fn play_event(&self, event: &PlannedEvent) -> Result<(), String> {
+        for op in input::ops(std::slice::from_ref(event))? {
             match op {
                 Op::Motion { x, y } => {
                     self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16)?;
@@ -715,8 +711,68 @@ impl Input for XTestInput {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+impl Input for XTestInput {
+    fn name(&self) -> &'static str {
+        "xtest"
+    }
+
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        if mode != Mode::Drive {
+            return input::ElementsOnly.post(events, mode, target);
+        }
+        if self.user_holds_modifier()? {
+            return Err("bad_command: the user holds a modifier key".into());
+        }
+        for event in events {
+            if let Err(err) = self.play_event(event) {
+                let _ = self.release_all();
+                return Err(err);
+            }
+            self.held.apply(event);
+        }
         self.x.conn.sync().map_err(e)?;
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        let names = self.held.names();
+        let events = self.held.release_events();
+        if events.is_empty() {
+            return Ok(names);
+        }
+        for event in &events {
+            self.play_event(event)?;
+        }
+        self.x.conn.sync().map_err(e)?;
+        self.held.clear();
+        Ok(names)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        let names = self.held.names();
+        let events = self.held.let_go_events();
+        if events.is_empty() {
+            return Ok(names);
+        }
+        for event in &events {
+            self.play_event(event)?;
+        }
+        self.x.conn.sync().map_err(e)?;
+        self.held.clear();
+        Ok(names)
     }
 }
 
